@@ -160,7 +160,7 @@ pub fn codes_to_ipa_opts(
     // Indices of the codes that are actual sounds, for neighbour lookups.
     // (the lengthener is a flag on its phoneme in C, not a neighbour).
     let is_sound = |c: &PhonemeCode| {
-        !c.is_boundary && c.code > 8 && c.code != PHON_END_WORD && c.code != PHON_LENGTHEN
+        !c.is_boundary && (c.code > 8 && c.code != crate::phoneme::PHON_STRESS_TONIC) && c.code != PHON_END_WORD && c.code != PHON_LENGTHEN
     };
     let real: Vec<usize> = codes
         .iter()

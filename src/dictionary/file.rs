@@ -780,6 +780,23 @@ fn build_letter_bits(lang: &str) -> Box<[u8; 256]> {
             for &c in vowels {
                 bits[c as usize] = (bits.at(c as usize) & 0x40) | 0x81;
             }
+            // The groups a language redefines (`ResetLetterBits`, then
+            // `SetLetterBits`): Czech and Slovak's G is every voiced letter,
+            // vowels too (`ž (_G` keeps "což ahoj" voiced).
+            let regroup: &[(u8, &[u8])] = match lang {
+                "cs" | "sk" => &[(5, b"bdgjlmnrvwzaeiouy")],
+                "is" => &[(4, b"kpst"), (3, b"jvr")],
+                "pt" => &[(1, b"bcdfgjkmnpqstvxz")],
+                _ => &[],
+            };
+            for &(group, letters) in regroup {
+                for b in bits.iter_mut() {
+                    *b &= !(1 << group);
+                }
+                for &c in letters {
+                    bits[c as usize] |= 1 << group;
+                }
+            }
         }
     }
 

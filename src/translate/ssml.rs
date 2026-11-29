@@ -39,6 +39,12 @@
 /// real input text.  The tokenizer maps it to a
 /// [`Token::ClauseBoundary`](crate::translate::Token::ClauseBoundary).
 pub(crate) const SSML_BREAK: char = '\u{E000}';
+/// Opens a word read in a `<say-as>` mode (C's `option_sayas`): the next
+/// character is the mode (`2` characters, `3` glyphs, `4` tts:char, `K`
+/// tts:key, `D` a digit mode), the word runs to [`SAYAS_END`].
+pub(crate) const SAYAS_START: char = '\u{E002}';
+/// Closes a [`SAYAS_START`] word.
+pub(crate) const SAYAS_END: char = '\u{E003}';
 
 /// The embedded-command letter that carries an SSML pause length, in
 /// milliseconds (`\x01<ms>Z`).
@@ -263,36 +269,97 @@ pub fn process_markup_opts(input: &str, break_mul: u32) -> (Vec<Segment>, Vec<Ma
     (w.finish(), marks)
 }
 
+/// The fragment as C's `ReadClause` splits it into clauses: each a list of
+/// segments, and whether it has a tonic.
+///
+/// A `<voice>` that changes the voice, `<break>`, `<p>`, `<s>`, `<br>` and
+/// `</speak>` each end a clause, which C prints as a line of its own even when
+/// it is empty, and the text after the last of them (or nothing) is one more.
+/// A clause ended by a `<voice>` or a `<break>` has no tonic syllable (one a
+/// `</voice>` ends has).
+///
+/// `resolve` names the language a `<voice>` selector picks, for telling
+/// whether it changes the voice from `base`'s.
+pub fn process_markup_clauses(
+    input: &str,
+    break_mul: u32,
+    base: &str,
+    resolve: &dyn Fn(&str) -> String,
+) -> Vec<(Vec<Segment>, bool)> {
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut w = Walker {
+        break_mul,
+        ..Walker::default()
+    };
+    w.voice_lang = Some((base.to_string(), resolve));
+    let mut i = 0;
+    while i < n {
+        let Some(&c) = chars.get(i) else { break };
+        if c == '<' {
+            if starts_with(&chars, i, "<!--") {
+                i = find_seq(&chars, i + 4, "-->").map(|p| p + 3).unwrap_or(n);
+                continue;
+            }
+            if matches!(chars.get(i + 1), Some('!') | Some('?')) {
+                i = find_char(&chars, i + 1, '>').map(|p| p + 1).unwrap_or(n);
+                continue;
+            }
+            let close = find_char(&chars, i + 1, '>').unwrap_or(n);
+            let inner: String = chars.iter().take(close).skip(i + 1).collect();
+            i = (close + 1).min(n);
+            w.apply_tag(&inner);
+            continue;
+        }
+        if c == '&' {
+            if let Some((decoded, len)) = decode_entity(chars.get(i..).unwrap_or_default()) {
+                for dc in decoded.chars() {
+                    w.emit_char(dc);
+                }
+                i += len;
+                continue;
+            }
+        }
+        w.emit_char(c);
+        i += 1;
+    }
+    let ends = std::mem::take(&mut w.clause_ends);
+    let mut segments = w.finish().into_iter();
+    let mut out = Vec::with_capacity(ends.len() + 1);
+    let mut taken = 0usize;
+    for (end, tonic) in ends {
+        out.push((segments.by_ref().take(end - taken).collect(), tonic));
+        taken = end;
+    }
+    out.push((segments.collect(), true));
+    out
+}
+
 /// What an open `<say-as>` element is doing, so the close tag can undo it.
 #[derive(Clone, Copy)]
 enum SayAsKind {
-    /// Spells the content out (incremented `spell_depth`).
-    Spell,
-    /// Sets a [`SayAs`] interpretation on emitted segments.
-    Interpret,
+    /// Sets a `<say-as>` mode; holds the one it replaced.
+    Mode(Option<char>),
     /// No text/interpret effect (e.g. `cardinal`, unknown).
     Other,
 }
 
-/// Map an `interpret-as` value to a translate-layer [`SayAs`] mode (those that
-/// need the language), or `None` for text-level / unhandled modes.
-fn interpret_mode(ia: &str) -> Option<SayAs> {
-    match ia {
-        "ordinal" | "vxml:ordinal" => Some(SayAs::Ordinal),
-        "date" => Some(SayAs::Date),
-        "time" => Some(SayAs::Time),
-        _ => None,
-    }
-}
 
 /// Mutable state for one pass over an SSML fragment.
-struct Walker {
+struct Walker<'a> {
     segments: Vec<Segment>,
     cur: String,
     /// `<mark>` reference points collected during the pass.
     marks: Vec<Mark>,
     /// Effective language for each open `<voice>` element (innermost last).
     voice_stack: Vec<Option<String>>,
+    /// Whether each open `<voice>` changed the voice (and so its close does).
+    voice_changed: Vec<bool>,
+    /// Where each clause ends, in finished segments, and whether it has a
+    /// tonic ([`process_markup_clauses`]).
+    clause_ends: Vec<(usize, bool)>,
+    /// The base language and a voice-selector resolver, when clauses are kept.
+    voice_lang: Option<(String, &'a dyn Fn(&str) -> String)>,
     /// What each open `<say-as>` element does (to undo on close).
     sayas_stack: Vec<SayAsKind>,
     /// Current interpretation applied to emitted segments.
@@ -303,6 +370,18 @@ struct Walker {
     /// (i.e. a `ph` attribute was present and emitted as `[[…]]`).
     phoneme_stack: Vec<bool>,
     spell_depth: usize,
+    /// The `<say-as>` mode in force (C's `option_sayas`), and whether a word
+    /// of it is open.
+    sayas_mode: Option<char>,
+    sayas_open: bool,
+    /// `<speak>` set a language of its own.
+    speak_lang: bool,
+    /// Where in the buffer a dot stands that a tag followed: C decides only
+    /// after the tag whether it ends the sentence (an upper-case letter).
+    dot_before_tag: Option<usize>,
+    /// The `<emphasis>` level in force, and the ones it replaced.
+    emphasis: u32,
+    emphasis_stack: Vec<u32>,
     suppress_depth: usize,
     /// One entry per open `<prosody>`: the rate / volume / pitch in force when
     /// it opened, so `</prosody>` can restore them.
@@ -322,18 +401,27 @@ struct Walker {
 /// taken against (upstream's `param_stack[0]`).
 const PROSODY_BASE: (i32, i32, i32) = (175, 100, 50);
 
-impl Default for Walker {
+impl Default for Walker<'_> {
     fn default() -> Self {
         Walker {
             segments: Vec::new(),
             cur: String::new(),
             marks: Vec::new(),
             voice_stack: Vec::new(),
+            voice_changed: Vec::new(),
+            clause_ends: Vec::new(),
+            voice_lang: None,
             sayas_stack: Vec::new(),
             interpret: SayAs::default(),
             sub_stack: Vec::new(),
             phoneme_stack: Vec::new(),
             spell_depth: 0,
+            sayas_mode: None,
+            sayas_open: false,
+            speak_lang: false,
+            dot_before_tag: None,
+            emphasis: 0,
+            emphasis_stack: Vec::new(),
             suppress_depth: 0,
             prosody_stack: Vec::new(),
             // Start at the engine's own parameters, so a span that changes
@@ -344,7 +432,7 @@ impl Default for Walker {
     }
 }
 
-impl Walker {
+impl Walker<'_> {
     fn current_lang(&self) -> Option<String> {
         self.voice_stack.last().cloned().flatten()
     }
@@ -361,6 +449,7 @@ impl Walker {
     }
 
     fn flush(&mut self) {
+        self.dot_before_tag = None;
         if !self.cur.is_empty() {
             let text = std::mem::take(&mut self.cur);
             let lang = self.current_lang();
@@ -372,6 +461,31 @@ impl Walker {
         }
     }
 
+    /// `\x01<value><letter>`, C's embedded command.
+    fn push_embedded(&mut self, value: u32, letter: char) {
+        if self.suppress_depth == 0 {
+            self.cur.push(crate::translate::CTRL_EMBEDDED);
+            self.cur.push_str(&value.to_string());
+            self.cur.push(letter);
+        }
+    }
+
+    fn close_sayas_word(&mut self) {
+        if self.sayas_open {
+            self.cur.push(SAYAS_END);
+            self.sayas_open = false;
+        }
+    }
+
+    /// A clause ends here.
+    fn end_clause(&mut self, tonic: bool) {
+        if self.suppress_depth > 0 {
+            return;
+        }
+        self.flush();
+        self.clause_ends.push((self.segments.len(), tonic));
+    }
+
     fn finish(mut self) -> Vec<Segment> {
         self.flush();
         self.segments
@@ -379,6 +493,31 @@ impl Walker {
 
     fn emit_char(&mut self, c: char) {
         if self.suppress_depth > 0 {
+            return;
+        }
+        if !c.is_whitespace() {
+            if let Some(at) = self.dot_before_tag.take() {
+                if !c.is_uppercase() && self.cur.get(at..at + 1) == Some(".") {
+                    self.cur.replace_range(at..at + 1, " ");
+                }
+            }
+        }
+        if let Some(mode) = self.sayas_mode {
+            // (Punctuation doesn't end a clause during a say-as: the word
+            // runs to the next space.  In a digit mode only the digits are
+            // read differently.)
+            let digit_mode = !matches!(mode, '2' | '3' | '4' | 'K');
+            if c.is_whitespace() || digit_mode && !c.is_ascii_digit() {
+                self.close_sayas_word();
+                self.cur.push(c);
+            } else {
+                if !self.sayas_open {
+                    self.cur.push(SAYAS_START);
+                    self.cur.push(mode);
+                    self.sayas_open = true;
+                }
+                self.cur.push(c);
+            }
             return;
         }
         if self.spell_depth > 0 && !c.is_whitespace() {
@@ -421,6 +560,7 @@ impl Walker {
         if self.suppress_depth == 0 {
             self.cur.push(SSML_BREAK);
         }
+        self.end_clause(true);
     }
 
     /// `\x01[+]<ms>Z`: the pause length, and whether it is wall-clock exact.
@@ -470,6 +610,11 @@ impl Walker {
             };
             ms = BREAK_VALUE.get(level).copied().unwrap_or_default();
             weak = level < 3;
+            if weak {
+                // (C writes `\x01<level>B`, a pre-pause on the next word but
+                // one, whatever `time` then says.)
+                self.push_embedded(u32::try_from(level).unwrap_or(2), 'B');
+            }
         }
         if let Some(t) = get_attr(attrs, "time")
             .as_deref()
@@ -488,10 +633,17 @@ impl Walker {
             if self.suppress_depth == 0 {
                 self.cur.push(SSML_BREAK);
             }
+            self.end_clause(false);
         }
     }
 
     fn apply_tag(&mut self, inner: &str) {
+        if self.dot_before_tag.is_none() {
+            let kept = self.cur.trim_end().len();
+            if self.cur.get(..kept).is_some_and(|t| t.ends_with('.') && !t.ends_with("..")) {
+                self.dot_before_tag = Some(kept - 1);
+            }
+        }
         let mut t = inner.trim();
         if t.is_empty() {
             return;
@@ -537,6 +689,26 @@ impl Walker {
                 }
             }
             "break" => self.emit_break(attrs),
+            // C's `SSML_EMPHASIS`: the level as an embedded `F` command, which
+            // marks the words in it from `moderate` up (`FLAG_EMPHASIZED`).
+            "emphasis" if !self_close => {
+                if is_close {
+                    let prev = self.emphasis_stack.pop().unwrap_or(0);
+                    self.emphasis = prev;
+                    self.push_embedded(prev, 'F');
+                } else {
+                    let level = match get_attr(attrs, "level").map(|l| l.trim().to_ascii_lowercase()).as_deref() {
+                        Some("none") => 1,
+                        Some("reduced") => 2,
+                        Some("strong") => 4,
+                        Some("x-strong") => 5,
+                        _ => 3,
+                    };
+                    self.emphasis_stack.push(self.emphasis);
+                    self.emphasis = level;
+                    self.push_embedded(level, 'F');
+                }
+            }
             // C: `<p>`/`<s>` open with CLAUSE_PARAGRAPH (700 ms), `</s>` ends
             // with CLAUSE_PERIOD (400 ms) and `</p>` with CLAUSE_PARAGRAPH.
             "p" => self.emit_break_ms(700),
@@ -559,6 +731,11 @@ impl Walker {
                 if is_close {
                     self.flush();
                     self.voice_stack.pop();
+                    // (C's `</voice>` ends the clause with a full stop's
+                    // tune, "but no pause"; it's `<voice>` that has none.)
+                    if self.voice_changed.pop().unwrap_or(false) {
+                        self.end_clause(true);
+                    }
                 } else if !self_close {
                     self.flush();
                     let lang = get_attr(attrs, "xml:lang")
@@ -566,45 +743,87 @@ impl Walker {
                         .or_else(|| get_attr(attrs, "name"))
                         .map(|l| l.to_ascii_lowercase())
                         .or_else(|| self.current_lang());
+                    // (A voice no different from the one speaking changes
+                    // nothing; a gender, age or variant does.)
+                    let changed = match &self.voice_lang {
+                        Some((base, resolve)) => {
+                            let key = |l: Option<&str>| l.map_or_else(|| base.clone(), |l| resolve(l));
+                            key(lang.as_deref()) != key(self.current_lang().as_deref())
+                        }
+                        None => lang != self.current_lang(),
+                    } || ["gender", "age", "variant"].iter().any(|a| get_attr(attrs, a).is_some());
+                    if changed {
+                        self.end_clause(false);
+                    }
                     self.voice_stack.push(lang);
+                    self.voice_changed.push(changed);
+                }
+            }
+            "speak" if is_close => {
+                self.end_clause(true);
+                if self.speak_lang {
+                    self.voice_stack.pop();
+                    self.voice_changed.pop();
+                }
+            }
+            // `<speak xml:lang=…>` sets the document's voice, as a `<voice>` does.
+            "speak" if !self_close => {
+                if let Some(lang) = get_attr(attrs, "xml:lang").or_else(|| get_attr(attrs, "lang")) {
+                    let lang = Some(lang.to_ascii_lowercase());
+                    let changed = match &self.voice_lang {
+                        Some((base, resolve)) => {
+                            let key = |l: Option<&str>| l.map_or_else(|| base.clone(), |l| resolve(l));
+                            key(lang.as_deref()) != key(self.current_lang().as_deref())
+                        }
+                        None => lang != self.current_lang(),
+                    };
+                    self.flush();
+                    if changed {
+                        self.end_clause(false);
+                    }
+                    self.voice_stack.push(lang);
+                    self.voice_changed.push(changed);
+                    self.speak_lang = true;
                 }
             }
 
             "say-as" => {
                 if is_close {
-                    match self.sayas_stack.pop() {
-                        Some(SayAsKind::Spell) => {
-                            self.spell_depth = self.spell_depth.saturating_sub(1);
-                        }
-                        Some(SayAsKind::Interpret) => {
-                            self.flush();
-                            self.interpret = SayAs::Normal;
-                        }
-                        _ => {}
+                    if let Some(SayAsKind::Mode(prev)) = self.sayas_stack.pop() {
+                        self.close_sayas_word();
+                        self.sayas_mode = prev;
                     }
                 } else if !self_close {
-                    let ia = get_attr(attrs, "interpret-as").unwrap_or_default();
-                    let ia = ia.to_ascii_lowercase();
-                    // `digits` reads each digit separately; spelling the content
-                    // out achieves that ("42" → "4 2" → "four two").
-                    let kind = if matches!(
-                        ia.as_str(),
-                        "characters" | "character" | "glyphs" | "spell" | "spell-out"
-                            | "digits" | "tts:digits"
-                            // Phone numbers: read each digit, `+`→"plus",
-                            // separators silent — the spell path already does this.
-                            | "telephone" | "tel" | "vxml:phone" | "phone-number"
-                    ) {
-                        self.spell_depth += 1;
-                        SayAsKind::Spell
-                    } else if let Some(mode) = interpret_mode(ia.as_str()) {
-                        // Date/time/ordinal need the language, so tag the segment
-                        // and let the translate layer render it.
-                        self.flush();
-                        self.interpret = mode;
-                        SayAsKind::Interpret
+                    // C's `mnem_interpret_as`: only these change the reading
+                    // (`ReadClause` writes `\x01<mode>Y`); any other value is
+                    // read as plain text.
+                    let ia = get_attr(attrs, "interpret-as").unwrap_or_default().to_ascii_lowercase();
+                    let detail = get_attr(attrs, "detail")
+                        .and_then(|d| d.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    let glyphs = get_attr(attrs, "format")
+                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("glyphs"));
+                    let mode = if glyphs {
+                        Some('3')
                     } else {
-                        SayAsKind::Other
+                        match ia.as_str() {
+                            "characters" => Some('2'),
+                            "tts:char" => Some('4'),
+                            "tts:key" => Some('K'),
+                            "telephone" => Some('D'),
+                            "tts:digits" if detail <= 1 => Some('D'),
+                            // `SAYAS_DIGITS + n`: groups of `n` digits, written
+                            // as the letter `a` + n.
+                            "tts:digits" => Some(char::from(b'a' + u8::try_from(detail.min(15)).unwrap_or(15))),
+                            _ => None,
+                        }
+                    };
+                    let kind = match mode {
+                        Some(m) => {
+                            self.close_sayas_word();
+                            SayAsKind::Mode(std::mem::replace(&mut self.sayas_mode, Some(m)))
+                        }
+                        None => SayAsKind::Other,
                     };
                     self.sayas_stack.push(kind);
                 }
@@ -851,7 +1070,8 @@ mod tests {
         assert_eq!(show(&strip_markup("<s>hello</s>")), "{700}|hello{400}|");
         // HTML `<br>` is C's HTML_BREAK — a colon, 300 ms.
         assert_eq!(show(&strip_markup("a<br/>b")), "a{300}|b");
-        assert_eq!(strip_markup("a <emphasis>b</emphasis> c"), "a b c");
+        // (`<emphasis>` is C's embedded `F` command, its level.)
+        assert_eq!(strip_markup("a <emphasis>b</emphasis> c"), "a \u{1}3Fb\u{1}0F c");
         assert_eq!(strip_markup("<speak>hi</speak>"), "hi");
         assert_eq!(strip_markup("x <foo bar='1'>y</foo> z"), "x y z");
     }
@@ -872,12 +1092,12 @@ mod tests {
     }
 
     #[test]
-    fn say_as_characters_spells_out() {
+    fn say_as_characters_marks_the_word() {
+        // C's `SAYAS_CHARS`: each word is spelled whole (punctuation and all),
+        // which the tokenizer reads from the marked word.
         assert_eq!(
-            strip_markup(r#"<say-as interpret-as="characters">cat</say-as>"#)
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["c", "a", "t"]
+            strip_markup(r#"<say-as interpret-as="characters">cat a.b</say-as>"#),
+            "\u{e002}2cat\u{e003} \u{e002}2a.b\u{e003}"
         );
         assert_eq!(
             strip_markup(r#"<say-as interpret-as="cardinal">42</say-as>"#),
@@ -886,63 +1106,22 @@ mod tests {
     }
 
     #[test]
-    fn say_as_digits_spells_each_digit() {
-        // `digits` spells the content out (each digit read separately).
+    fn say_as_telephone_marks_the_digits() {
+        // `SAYAS_DIGITS1`: only the digits are read differently.
         assert_eq!(
-            strip_markup(r#"<say-as interpret-as="digits">42</say-as>"#)
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["4", "2"]
-        );
-        // Leading zeros are preserved as separate digits.
-        assert_eq!(
-            strip_markup(r#"<say-as interpret-as="digits">007</say-as>"#)
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["0", "0", "7"]
-        );
-        // `cardinal`/`number` are read as a whole number (content untouched).
-        assert_eq!(
-            strip_markup(r#"<say-as interpret-as="cardinal">42</say-as>"#),
-            "42"
+            strip_markup(r#"<say-as interpret-as="telephone">+1 555-12</say-as>"#),
+            "+\u{e002}D1\u{e003} \u{e002}D555\u{e003}-\u{e002}D12\u{e003}"
         );
     }
 
     #[test]
-    fn say_as_telephone_spells_out() {
-        // Phone numbers spell each digit; `+`/`-` are kept as separate tokens
-        // (spoken/silent downstream).
-        assert_eq!(
-            strip_markup(r#"<say-as interpret-as="telephone">555</say-as>"#)
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["5", "5", "5"]
-        );
-        assert_eq!(
-            strip_markup(r#"<say-as interpret-as="tel">+1</say-as>"#)
-                .split_whitespace()
-                .collect::<Vec<_>>(),
-            ["+", "1"]
-        );
-    }
-
-    #[test]
-    fn say_as_ordinal_tags_segment() {
-        let segs = process_markup(r#"the <say-as interpret-as="ordinal">3</say-as> item"#);
-        // The number is its own segment, tagged Ordinal.
-        let ordinal: Vec<_> = segs
-            .iter()
-            .filter(|s| s.interpret == SayAs::Ordinal)
-            .collect();
-        assert_eq!(ordinal.len(), 1, "{segs:?}");
-        assert_eq!(ordinal[0].text.trim(), "3");
-        // Surrounding text stays Normal.
-        assert!(segs
-            .iter()
-            .any(|s| s.interpret == SayAs::Normal && s.text.contains("the")));
-        assert!(segs
-            .iter()
-            .any(|s| s.interpret == SayAs::Normal && s.text.contains("item")));
+    fn say_as_values_c_does_not_know_are_plain_text() {
+        // C's `mnem_interpret_as` has characters, tts:char, tts:key,
+        // tts:digits and telephone; anything else reads as written.
+        for ia in ["digits", "ordinal", "date", "time", "tel", "spell-out"] {
+            let text = format!(r#"the <say-as interpret-as="{ia}">3</say-as> item"#);
+            assert_eq!(strip_markup(&text), "the 3 item", "{ia}");
+        }
     }
 
     #[test]
@@ -973,17 +1152,6 @@ mod tests {
         assert!(document_prosody(r#"<prosody pitch="200Hz">x</prosody>"#).is_none());
     }
 
-    #[test]
-    fn say_as_date_time_tag_segments() {
-        let segs = process_markup(r#"<say-as interpret-as="date">2024-01-15</say-as>"#);
-        assert!(segs
-            .iter()
-            .any(|s| s.interpret == SayAs::Date && s.text.contains("2024")));
-        let segs = process_markup(r#"<say-as interpret-as="time">14:30</say-as>"#);
-        assert!(segs
-            .iter()
-            .any(|s| s.interpret == SayAs::Time && s.text.contains("14:30")));
-    }
 
     #[test]
     fn sub_replaces_with_alias() {
@@ -1064,21 +1232,22 @@ mod tests {
         );
         assert_eq!(
             show(&strip_markup("a<break strength=\"weak\"/>b")),
-            "a{140}b"
+            // (C's `\x01<level>B` pre-pause, then the duration.)
+            "a{2}{140}b"
         );
         assert_eq!(
             show(&strip_markup("a<break strength=\"x-weak\"/>b")),
-            "a{70}b"
+            "a{1}{70}b"
         );
-        assert_eq!(show(&strip_markup("a<break strength=\"none\"/>b")), "a{0}b");
+        assert_eq!(show(&strip_markup("a<break strength=\"none\"/>b")), "a{0}{0}b");
         // An unknown strength is C's `weak`, and `time` wins over `strength`.
         assert_eq!(
             show(&strip_markup("a<break strength=\"huh\"/>b")),
-            "a{140}b"
+            "a{2}{140}b"
         );
         assert_eq!(
             show(&strip_markup("a<break strength=\"weak\" time=\"300ms\"/>b")),
-            "a{+300}|b"
+            "a{2}{+300}|b"
         );
     }
 

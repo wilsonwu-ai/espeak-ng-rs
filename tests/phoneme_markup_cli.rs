@@ -19,14 +19,13 @@ fn x_markup_mode_processes_ssml() {
         eprintln!("[SKIP] no en data");
         return;
     }
-    // Tags stripped, entities decoded, say-as applied — identical to plain text.
-    assert_eq!(
-        run(&["-x", "-m", "<emphasis>hello</emphasis>"]),
-        run(&["-x", "hello"])
-    );
+    // Tags stripped and entities decoded; `<emphasis>` is C's: a short pause
+    // before the word (`espeak-ng -m -x`).
+    assert_eq!(run(&["-x", "-m", "<emphasis>hello</emphasis>"]), "_!h@l'oU");
+    // (C has no `ordinal` say-as: the number reads as written.)
     assert_eq!(
         run(&["-x", "-m", r#"<say-as interpret-as="ordinal">3</say-as>"#]),
-        run(&["-x", "3rd"])
+        run(&["-x", "3"])
     );
     // The entity decodes to the *symbol*, which the dictionary reads as "and"
     // preceded by a short pause (`en_list`: `& _and $u+`), so compare against

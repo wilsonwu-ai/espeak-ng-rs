@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **SSML is read as C reads it.** `--ipa -m` and `-x -m` print a line per C
+  clause, empty ones too: a `<voice>` that changes the voice, `<break>`,
+  `<p>`, `<s>`, `<br>` and `</speak>` each end one, and `<speak xml:lang>`
+  sets the document's voice. A clause a `<voice>` or `<break>` ends has no
+  tonic; a dot before a tag ends a sentence only if an upper-case letter
+  follows the tag. `-x -m` now switches voices (it ignored `<voice>`).
+- `<say-as>` has C's five modes and no others: `characters` (and
+  `format="glyphs"`) and `tts:char` spell each word with C's pauses,
+  `tts:key` names a key, `telephone` and `tts:digits` read digits two to a
+  pause or in groups. `ordinal`, `date`, `time`, `digits` and the rest read
+  the text as written, as in C (the port's own English renderings are gone).
+- `<emphasis>` (from `moderate` up) gives each word a short pause before it
+  and emphatic stress, which takes the primary off a syllable just before
+  it (`one <emphasis>two</emphasis>` is `w,0n_! t'u:`); a weak `<break>` is a
+  pause before the second word after it.
+
+### Fixed
+
+- A word with a prefix and a suffix is looked up again with its prefix, as
+  C does (`recalling` is "recall" + `-ing`, `miscreants`, `outlays`), and a
+  verb ending selects the verb form of the stem.
+- The space after a clause mark is kept when the mark is read as text:
+  `! !` is two exclamations, `! - go` has the dash's pause.
+- A pause before a word is kept apart from the pause a spoken name ends in
+  (`! - go`).
+- A Hungarian Roman ordinal (`XII.`) has no second stress.
+- Italian's pause between vowels goes after a long vowel (`nd ab`).
+- An emphatic stress mark is not taken for a sound by the phoneme programs
+  (Russian `три` keeps its `r;`).
+- C's `confirm_prefix`: a word whose prefix disappears once a suffix is off
+  keeps the suffix and no prefix (German `unserer` is "uns" + `-erer`). A
+  rule's `e#` makes a later `e` silent for the rules after it (English
+  "referraler"), and a stem is looked up again without an added `e` or a
+  doubled last letter (Dutch "bevendde" is "bevend").
+- Letter groups the languages redefine: Czech and Slovak's voiced group
+  takes in the vowels ("což ahoj" keeps `Z`), and Icelandic's and
+  Portuguese's own groups are set. Slovak combines a word with the next only
+  up to four syllables, as Czech does.
+- `$double` lengthens a pause the next word starts with, which C then doubles
+  (Finnish "puhe &" is `p'uhe_ _'et`); `$brk` counts a symbol after it as a
+  word (Greek "μαζί /"); a spaced dash at the clause's end is silent, and one
+  before a final bracket pauses there.
+- A bracket is the next word for the rules' look ahead (Portuguese
+  "tremores (" ends in `s#`), and a `$strend2` word takes the clause's stress
+  when the last word has none (Hungarian "hallatszott A von").
+- A dotted-letter series goes on past a kept dot (`a.b. c.d. y` is one
+  word).
+- A word gap goes before the first word of a clause that opens with a pause
+  (Vietnamese and Chinese `( khi` is `_:_:_|x,i1`), but not inside a word
+  whose reading opens with a pause (Vietnamese `!` is `_:tS'@3m…`).
+- Any symbol C keeps is the next word for the rules' look ahead (Greek
+  "είχες . γιατί" keeps its `s`), and a silent symbol keeps the word before
+  it from ending the clause (Portuguese "groso neles /" is `n,elys`).
+- Dutch reads a prefixed word with flags of its own with a secondary stem
+  (`behalve $pause` is `b@h,Alv@` after a stressed word).
+- A doubled consonant goes before a number's word end and after a switched
+  word, and only a sound in its own clause counts as one before it (Arabic
+  "5 عمرو" is `x'amsaA Amr`).
+- A spaced dot followed by another is no longer glued to it (`minaret . . A`),
+  and a dot glued to one that ends the clause is silent (`cat .. Dog`).
+
 ## [0.3.0] - 2026-11-28
 
 ### Breaking

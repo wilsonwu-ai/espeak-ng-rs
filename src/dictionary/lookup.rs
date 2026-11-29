@@ -360,7 +360,27 @@ pub fn lookup(dict: &Dictionary, word: &str, ctx: &LookupCtx) -> Option<LookupRe
         return None;
     }
 
-    lookup_dict2(dict, &word_bytes, ctx)
+    let found = lookup_dict2(dict, &word_bytes, ctx);
+    if found.as_ref().is_some_and(|r| !r.phonemes.is_empty()) || word_bytes.len() < 2 {
+        return found;
+    }
+    // C's `LookupDictList`: not found, try the word without the `e` taking a
+    // suffix off added, or without a doubled last letter (`SUFX_D`: Dutch
+    // "bevendde" − `e` is "bevendd", listed as "bevend").
+    let n = word_bytes.len();
+    let retry = if ctx.end_flags & super::FLAG_SUFX_E_ADDED != 0 && word_bytes.last() == Some(&b'e') {
+        true
+    } else {
+        ctx.end_flags & super::SUFX_D != 0 && word_bytes.get(n - 1) == word_bytes.get(n - 2)
+    };
+    if retry {
+        if let Some(r) = lookup_dict2(dict, word_bytes.get(..n - 1).unwrap_or_default(), ctx)
+            .filter(|r| !r.phonemes.is_empty())
+        {
+            return Some(r);
+        }
+    }
+    found
 }
 
 #[cfg(test)]

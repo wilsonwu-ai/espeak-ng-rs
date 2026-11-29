@@ -68,10 +68,9 @@ fn set_voice_by_query_resolves_name_and_language() {
 }
 
 #[test]
-fn say_as_interpret_applies_in_audio() {
-    // The interpret modes (ordinal/date/time) were only applied on `-x`/`--ipa`;
-    // the audio path now applies them too — so `<say-as ordinal>3</say-as>` reads
-    // "third" (== "3rd"), not "three".
+fn say_as_values_c_does_not_know_read_as_written_in_audio() {
+    // C's `say-as` knows characters, tts:char, tts:key, tts:digits and
+    // telephone; `ordinal` and `date` read the text as written, in audio too.
     let Some(mut e) = engine() else { return };
     e.set_markup(true);
     let ordinal = e
@@ -82,17 +81,10 @@ fn say_as_interpret_applies_in_audio() {
         .synth(r#"<say-as interpret-as="date">2024-01-15</say-as>"#)
         .unwrap()
         .0;
-    e.set_markup(false);
-    assert_eq!(
-        ordinal,
-        e.synth("3rd").unwrap().0,
-        "audio ordinal must read '3rd'"
-    );
-    assert_eq!(
-        date,
-        e.synth("January 15th 2024").unwrap().0,
-        "audio date must read worded form"
-    );
+    let plain_ordinal = e.synth("3").unwrap().0;
+    let plain_date = e.synth("2024-01-15").unwrap().0;
+    assert_eq!(ordinal, plain_ordinal, "ordinal say-as reads the number as written");
+    assert_eq!(date, plain_date, "date say-as reads the date as written");
 }
 
 #[test]
@@ -102,7 +94,8 @@ fn markup_tags_are_not_spoken_in_audio() {
     let Some(mut e) = engine() else { return };
     let plain = samples(&e, "hello");
     e.set_markup(true);
-    let tagged = samples(&e, "<emphasis>hello</emphasis>");
+    // (A tag C doesn't know; `<emphasis>` changes the reading, as in C.)
+    let tagged = samples(&e, "<foo>hello</foo>");
     assert_eq!(
         tagged, plain,
         "SSML tags should be stripped in audio, not spoken"

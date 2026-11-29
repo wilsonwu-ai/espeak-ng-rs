@@ -22,17 +22,6 @@ fn assert_markup_eq_plain(t: &Translator, markup: &str, plain: &str) {
     assert_eq!(got, want, "\n  markup: {markup:?}\n   plain: {plain:?}");
 }
 
-#[test]
-fn formatting_tags_are_stripped_content_kept() {
-    let Some(t) = en() else {
-        eprintln!("[SKIP] no en data");
-        return;
-    };
-    assert_markup_eq_plain(&t, "a <emphasis>b</emphasis> c", "a b c");
-    assert_markup_eq_plain(&t, "a <prosody rate=\"50\">b</prosody> c", "a b c");
-    assert_markup_eq_plain(&t, "x <foo bar='1'>y</foo> z", "x y z");
-    assert_markup_eq_plain(&t, "<speak>hello world</speak>", "hello world");
-}
 
 #[test]
 fn entities_are_decoded() {
@@ -46,50 +35,7 @@ fn entities_are_decoded() {
     assert_markup_eq_plain(&t, "3 &lt; 5", "3 < 5");
 }
 
-#[test]
-fn say_as_digits_reads_each_digit() {
-    let Some(t) = en() else {
-        eprintln!("[SKIP] no en data");
-        return;
-    };
-    // `digits` spells each digit: "42" == "4 2" == "four two", not "forty two".
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="digits">42</say-as>"#, "4 2");
-    // Distinct from `cardinal`, which reads the whole number.
-    let digits = t
-        .text_to_ipa_ssml(r#"<say-as interpret-as="digits">42</say-as>"#)
-        .unwrap();
-    let cardinal = t
-        .text_to_ipa_ssml(r#"<say-as interpret-as="cardinal">42</say-as>"#)
-        .unwrap();
-    assert_ne!(digits, cardinal, "digits and cardinal must differ");
-}
 
-#[test]
-fn say_as_ordinal_reads_ordinals() {
-    let Some(t) = en() else {
-        eprintln!("[SKIP] no en data");
-        return;
-    };
-    // Ordinal reading: "3" → "3rd" → "third", not "three".
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="ordinal">3</say-as>"#, "3rd");
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="ordinal">21</say-as>"#, "21st");
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="ordinal">12</say-as>"#, "12th");
-    // Inline in a clause stays a single clause ("the third item").
-    assert_markup_eq_plain(
-        &t,
-        r#"the <say-as interpret-as="ordinal">3</say-as> item"#,
-        "the 3rd item",
-    );
-    // Distinct from a plain cardinal reading.
-    let ord = t
-        .text_to_ipa_ssml(r#"<say-as interpret-as="ordinal">3</say-as>"#)
-        .unwrap();
-    assert_ne!(
-        ord,
-        t.text_to_ipa("3").unwrap(),
-        "ordinal must differ from cardinal"
-    );
-}
 
 #[test]
 fn voice_name_resolves_in_ssml() {
@@ -115,27 +61,6 @@ fn voice_name_resolves_in_ssml() {
     assert_eq!(fallback.trim(), t.text_to_ipa("hello").unwrap());
 }
 
-#[test]
-fn say_as_date_and_time() {
-    let Some(t) = en() else {
-        eprintln!("[SKIP] no en data");
-        return;
-    };
-    // Date: ISO YYYY-MM-DD → "Month Dayth Year".
-    assert_markup_eq_plain(
-        &t,
-        r#"<say-as interpret-as="date">2024-01-15</say-as>"#,
-        "January 15th 2024",
-    );
-    // Time: HH:MM read as two numbers, with "oh"/"o'clock" refinements.
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="time">14:30</say-as>"#, "14 30");
-    assert_markup_eq_plain(&t, r#"<say-as interpret-as="time">9:05</say-as>"#, "9 oh 5");
-    assert_markup_eq_plain(
-        &t,
-        r#"<say-as interpret-as="time">14:00</say-as>"#,
-        "14 o'clock",
-    );
-}
 
 #[test]
 fn phoneme_ph_matches_inline_phonemes() {
@@ -269,4 +194,39 @@ fn mark_events_are_emitted() {
     // Events are in non-decreasing audio order and within the clip.
     let end = events.last().unwrap().audio_position_ms;
     assert!(events.iter().all(|e| e.audio_position_ms <= end));
+}
+
+/// SSML read as C espeak-ng reads it (`espeak-ng -m --ipa`): a line per C
+/// clause, empty ones too; `<voice>` and `<break>` clauses without a tonic;
+/// `<emphasis>`; and the five `say-as` modes C has, any other value reading
+/// the text as written.
+#[test]
+fn ssml_reads_as_c() {
+    let Some(t) = en() else {
+        eprintln!("[SKIP] no en data");
+        return;
+    };
+    for (markup, want) in [
+        ("a <emphasis>b</emphasis> c", "ɐ bˈiː sˈiː"),
+        ("a <prosody rate=\"50\">b</prosody> c", "ɐ bˈiː sˈiː"),
+        ("x <foo bar='1'>y</foo> z", "ˈɛks wˈaɪ zˈɛd"),
+        ("<speak>hello world</speak>", "həlˈəʊ wˈɜːld\n"),
+        ("<say-as interpret-as=\"digits\">42</say-as>", "fˈɔːti tˈuː"),
+        ("<say-as interpret-as=\"cardinal\">42</say-as>", "fˈɔːti tˈuː"),
+        ("<say-as interpret-as=\"ordinal\">3</say-as>", "θɹˈiː"),
+        ("the <say-as interpret-as=\"ordinal\">3</say-as> item", "ðə θɹˈiː ˈaɪtəm"),
+        ("<say-as interpret-as=\"date\">2024-01-15</say-as>", "tˈuː θˈaʊzənd ən twˈɛnti fˈɔː dˈaʃ zˈiəɹəʊ wˈɒn dˈaʃ fˈɪftiːn"),
+        ("<say-as interpret-as=\"time\">14:30</say-as>", "fˈɔːtiːn θˈɜːti"),
+        ("x <say-as interpret-as=\"characters\">abc</say-as> y", "ˈɛks ˌeɪbˌiːsˈiː wˈaɪ"),
+        ("x <say-as interpret-as=\"tts:char\">ab</say-as> y", "ˈɛks ˌeɪbˈiː wˈaɪ"),
+        ("x <say-as interpret-as=\"telephone\">555-1234</say-as> y", "ˈɛks fˈaɪvfˈaɪvfˈaɪv dˈaʃ wˈɒntˈuːθɹˈiːfˈɔː wˈaɪ"),
+        ("x <say-as interpret-as=\"tts:key\">a</say-as> y", "ˈɛks ˈeɪ wˈaɪ"),
+        ("one <emphasis>two</emphasis> three", "wˌɒn tˈuː θɹˈiː"),
+        ("one <break/> two", "wˌɒn\ntˈuː"),
+        ("a <break strength=\"weak\"/> b c d", "ɐ bˈiː sˈiː dˈiː"),
+        ("<speak>one <voice name=\"de\">eins</voice> two</speak>", "wˌɒn\nˈaɪns\ntˈuː\n"),
+        ("<speak><p>one</p></speak>", "\nwˈɒn\n\n"),
+    ] {
+        assert_eq!(t.text_to_ipa_ssml(markup).unwrap(), want, "{markup:?}");
+    }
 }

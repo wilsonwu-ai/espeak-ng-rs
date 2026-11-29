@@ -1449,7 +1449,7 @@ fn annotate_codes(
                 }
                 Some(_) => {}
                 // A tone belongs to the vowel before it; it isn't in C's list.
-                None if c.code > 8
+                None if (c.code > 8 && c.code != crate::phoneme::PHON_STRESS_TONIC)
                     && !c.is_boundary
                     && phdata
                         .get(c.code)

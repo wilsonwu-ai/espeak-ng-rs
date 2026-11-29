@@ -766,7 +766,7 @@ pub fn match_rule(
                             let search_end = post_ptr;
                             for k in search_start..search_end {
                                 if k < word.len() && word.at(k) == b'e' {
-                                    match_.del_fwd = rules_abs_offset + k; // approximate
+                                    match_.del_fwd = k;
                                     break;
                                 }
                             }
@@ -1216,6 +1216,9 @@ pub fn translate_rules(
 /// IPA-level phoneme resolution (used for language-specific overrides).
 ///
 /// [`PhonemeData`]: crate::phoneme::load::PhonemeData
+/// C's `FLAG_NO_PREFIX` word flag: a prefix rule matches as a plain rule.
+pub const FLAG_NO_PREFIX: u32 = 0x2000_0000;
+
 pub fn translate_rules_phdata(
     dict: &Dictionary,
     word_buf: &[u8],
@@ -1253,7 +1256,7 @@ pub fn translate_rules_phdata(
 #[allow(clippy::too_many_arguments)]
 pub fn translate_rules_ext(
     dict: &Dictionary,
-    word_buf: &[u8],
+    word_buf_in: &[u8],
     word_start: usize,
     word_flags: u32,
     dict_flags: u32,
@@ -1284,7 +1287,18 @@ pub fn translate_rules_ext(
     let mut group2_miss = false;
     // C's `any_alpha`: the letters met so far, this one included.
     let mut any_alpha = 0usize;
-    while pos < word_buf.len() {
+    // C rewrites the word as it goes: a rule's `e#` turns a later `e` into
+    // the silent `E` (`REPLACED_E`) the rules after it see.  English
+    // "referraler": `a (Be#` makes the last `er` `Er`.
+    let mut owned = word_buf_in.to_vec();
+    let mut pending_del: Option<usize> = None;
+    while pos < owned.len() {
+        if let Some(k) = pending_del.take() {
+            if let Some(b) = owned.get_mut(k) {
+                *b = REPLACED_E;
+            }
+        }
+        let word_buf: &[u8] = &owned;
         let c = word_buf.at(pos);
         if c == 0 || c == b' ' {
             break;
@@ -1649,8 +1663,14 @@ pub fn translate_rules_ext(
                 // always wins — C returns from `TranslateRules` right there — but
                 // for suffixes keep the first match, which is what the rest of
                 // this port's suffix handling expects.
+                // (C's `FLAG_NO_PREFIX`: a prefix match is taken as an
+                // ordinary one, for the check that a prefix still stands
+                // once a suffix is off.)
+                let prefix_ignored =
+                    match1.end_type & SUFX_P != 0 && word_flags & FLAG_NO_PREFIX != 0;
                 if match1.end_type != 0
                     && want_ending
+                    && !prefix_ignored
                     && (out_end_type == 0 || match1.end_type & SUFX_P != 0)
                 {
                     out_stem_ph_len = before_len;
@@ -1659,7 +1679,10 @@ pub fn translate_rules_ext(
                         .extend_from_slice(out_phonemes.get(before_len..).unwrap_or_default());
                 }
             }
-            if match1.end_type != 0 && want_ending {
+            if match1.end_type != 0
+                && want_ending
+                && !(match1.end_type & SUFX_P != 0 && word_flags & FLAG_NO_PREFIX != 0)
+            {
                 out_end_type = match1.end_type;
                 out_suffix_start = pos; // pos points to start of suffix in word_buf
                                         // C returns from `TranslateRules` as soon as a standard
@@ -1673,6 +1696,13 @@ pub fn translate_rules_ext(
                 if match1.end_type & SUFX_P != 0 {
                     break;
                 }
+            }
+            // (Not for an ending, where C returns before it rewrites.)
+            let ending_here = match1.end_type != 0
+                && want_ending
+                && !(match1.end_type & SUFX_P != 0 && word_flags & FLAG_NO_PREFIX != 0);
+            if !ending_here && match1.del_fwd != usize::MAX {
+                pending_del = Some(match1.del_fwd);
             }
         }
 

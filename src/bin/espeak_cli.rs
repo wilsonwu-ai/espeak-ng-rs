@@ -813,40 +813,55 @@ fn phoneme_output(cli: &Cli, text: &str) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
         ipa
     } else {
-        // `-x` with `-m`: the codes path takes plain text, so process SSML first
-        // (strip tags, decode entities, apply say-as) — matching `--ipa -m`.
-        // (Cross-`<voice>` language switching in `-x` is not yet wired.)
-        let src = if cli.markup {
-            espeak_ng::translate::ssml_to_speech_text_opts(
-                text,
-                translator.options.lang.as_str(),
-                cli.ssml_break.unwrap_or(100),
-            )
+        // `-x` with `-m`: a line per SSML clause, as C prints them, each in its
+        // voice's language and with that language's phoneme table.
+        let pieces: Vec<(Option<String>, String, bool)> = if cli.markup {
+            translator
+                .ssml_clauses(text, cli.ssml_break.unwrap_or(100))
+                .into_iter()
+                .map(|c| (c.lang, c.text, c.tonic))
+                .collect()
         } else {
-            text.to_string()
+            vec![(None, text.to_string(), true)]
         };
-        let codes = translator
-            .translate_to_codes(&src)
+        let mut lines: Vec<String> = Vec::new();
+        for (lang, src, tonic) in pieces {
+            let voice;
+            let tr = match &lang {
+                Some(l) => match espeak_ng::translate::Translator::new(l, Some(&data_dir)) {
+                    Ok(t) => {
+                        voice = t;
+                        &voice
+                    }
+                    Err(_) => &translator,
+                },
+                None => &translator,
+            };
+            let codes = tr
+                .translate_to_codes_tonic(&src, tonic)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
+            let mut phdata = PhonemeData::load(&data_dir)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
+            // Same resolution as the library path (voice `phonemes` directive,
+            // then the primary subtag) so a regional locale without its own
+            // table — pt-br, fr-ca, en-gb — doesn't fail here after working in
+            // `--ipa`.
+            espeak_ng::translate::select_phoneme_table(
+                &mut phdata,
+                &data_dir,
+                tr.options.lang.as_str(),
+            )
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
-        let mut phdata = PhonemeData::load(&data_dir)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
-        // Same resolution as the library path (voice `phonemes` directive, then
-        // the primary subtag) so a regional locale without its own table — pt-br,
-        // fr-ca, en-gb — doesn't fail here after working in `--ipa`.
-        espeak_ng::translate::select_phoneme_table(
-            &mut phdata,
-            &data_dir,
-            translator.options.lang.as_str(),
-        )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{e}")))?;
-        format_x(
-            &codes,
-            &phdata,
-            cli.sep,
-            cli.tie,
-            &data_dir,
-            translator.options.lang.as_str(),
-        )
+            lines.push(format_x(
+                &codes,
+                &phdata,
+                cli.sep,
+                cli.tie,
+                &data_dir,
+                tr.options.lang.as_str(),
+            ));
+        }
+        lines.join("\n")
     };
 
     print_invalid_phoneme_codes();
